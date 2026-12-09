@@ -1,8 +1,18 @@
 # dotnet-saga-orchestrator
 
+[![NuGet](https://img.shields.io/nuget/v/sarmkadan.dotnet-saga-orchestrator.svg)](https://www.nuget.org/packages/sarmkadan.dotnet-saga-orchestrator)
+[![Build](https://github.com/sarmkadan/dotnet-saga-orchestrator/actions/workflows/build.yml/badge.svg)](https://github.com/sarmkadan/dotnet-saga-orchestrator/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+## Why this library
+
+Most saga examples stop at the happy path. This library covers the parts that are easy to get wrong: ordered step execution, compensating transactions when a step fails permanently, per-step retry and timeout policies, and a saga state machine with an xUnit suite behind it. Storage sits behind four repository interfaces, so you can start with the in-memory defaults and swap in a durable store once sagas need to survive a restart.
+
 ## Table of Contents
 
+- [Why this library](#why-this-library)
 - [Architecture](#architecture)
+- [Persistence and Recovery](#persistence-and-recovery)
 - [SagaIdGenerator](#sagaidgenerator)
 - [SagaCliCommand](#sagaclicommand)
 - [SagaCliCommandExtensions](#sagaclicommandextensions)
@@ -33,6 +43,187 @@
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the layer breakdown (Core / Application / Data / Infrastructure), the saga execution and compensation data flow, extension points, and the reasoning behind the bigger design decisions.
 
+
+## Persistence and Recovery
+
+The orchestrator never talks to storage directly. All state goes through four repository interfaces in `SagaOrchestrator.Data.Repositories`:
+
+| Interface | Holds |
+|---|---|
+| `ISagaRepository` | Saga instances, including their `Steps` list |
+| `ISagaStepRepository` | Step records, written on every step state change |
+| `ICompensationTransactionRepository` | Rollback work queued for a failed or cancelled saga |
+| `ISagaDefinitionRepository` | Reusable saga definitions used by `SagaDefinitionService` |
+
+`AddSagaOrchestrator()` registers in-memory implementations of all four. Nothing survives a process restart until you replace them. There is no `ISagaStore` interface: `SagaStore` in `SagaOrchestrator.Application.Services` is a snapshot-history helper built on top of the repositories, not a storage backend.
+
+### Built-in stores
+
+| Store | Implements | Storage | Survives restart | Registered by `AddSagaOrchestrator()` | Needed for recovery |
+|---|---|---|---|---|---|
+| `InMemorySagaRepository` | `ISagaRepository` | In-process dictionary; reads return JSON copies | No | Yes, singleton | Yes |
+| `InMemorySagaStepRepository` | `ISagaStepRepository` | In-process dictionary | No | Yes, singleton | Yes |
+| `InMemoryCompensationTransactionRepository` | `ICompensationTransactionRepository` | In-process dictionary | No | Yes, singleton | Yes, for `Compensating` sagas |
+| `InMemorySagaDefinitionRepository` | `ISagaDefinitionRepository` | In-process dictionary | No | Yes, singleton | No, each saga carries its own copy of its definition |
+| `SagaStore` | None (wraps `ISagaRepository` and `ISagaStepRepository`) | In-process snapshot history | No | No, construct it yourself | No, audit and debugging only |
+
+### Implementing a custom store
+
+The skeletons below list every member of the three runtime-state interfaces with the exact signatures from the source. Replace each `NotImplementedException` with your storage calls.
+
+```csharp
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using SagaOrchestrator.Core.Domain.Enums;
+using SagaOrchestrator.Core.Domain.Models;
+using SagaOrchestrator.Data.Repositories;
+
+public class SqlSagaRepository : ISagaRepository
+{
+    public Task<Saga?> GetByIdAsync(string id) => throw new NotImplementedException();
+    public Task<Saga?> GetByCorrelationIdAsync(string correlationId) => throw new NotImplementedException();
+    public Task<Saga?> CreateAsync(Saga saga) => throw new NotImplementedException();
+    public Task<Saga?> UpdateAsync(Saga saga) => throw new NotImplementedException();
+    public Task<bool> DeleteAsync(string id) => throw new NotImplementedException();
+    public Task<List<Saga>> GetAllAsync() => throw new NotImplementedException();
+    public Task<List<Saga>> GetByStatusAsync(SagaStatus status) => throw new NotImplementedException();
+    public Task<List<Saga>> SearchAsync(Dictionary<string, object> criteria) => throw new NotImplementedException();
+}
+
+public class SqlSagaStepRepository : ISagaStepRepository
+{
+    public Task<SagaStep?> GetByIdAsync(string id) => throw new NotImplementedException();
+    public Task<SagaStep?> CreateAsync(SagaStep step) => throw new NotImplementedException();
+    public Task<SagaStep?> UpdateAsync(SagaStep step) => throw new NotImplementedException();
+    public Task<bool> DeleteAsync(string id) => throw new NotImplementedException();
+    public Task<List<SagaStep>> GetBySagaIdAsync(string sagaId) => throw new NotImplementedException();
+    public Task<List<SagaStep>> GetAllAsync() => throw new NotImplementedException();
+    public Task<SagaStep?> GetByOrderAsync(string sagaId, int order) => throw new NotImplementedException();
+    public Task<List<SagaStep>> GetByStatusAsync(SagaStepStatus status) => throw new NotImplementedException();
+}
+
+public class SqlCompensationTransactionRepository : ICompensationTransactionRepository
+{
+    public Task<CompensationTransaction?> GetByIdAsync(string id) => throw new NotImplementedException();
+    public Task<CompensationTransaction?> CreateAsync(CompensationTransaction transaction) => throw new NotImplementedException();
+    public Task<CompensationTransaction?> UpdateAsync(CompensationTransaction transaction) => throw new NotImplementedException();
+    public Task<bool> DeleteAsync(string id) => throw new NotImplementedException();
+    public Task<List<CompensationTransaction>> GetBySagaIdAsync(string sagaId) => throw new NotImplementedException();
+    public Task<List<CompensationTransaction>> GetAllAsync() => throw new NotImplementedException();
+    public Task<List<CompensationTransaction>> GetByStatusAsync(CompensationStatus status) => throw new NotImplementedException();
+}
+```
+
+Contract points the built-in stores rely on:
+
+- **Lifetime.** Register the stores as singletons. `SagaOrchestrationService` and `CompensationService` are singletons and hold these repositories for their whole lifetime.
+- **Atomic saga updates.** `ISagaRepository` requires saga state transitions to be persisted atomically.
+- **Saga document.** A `Saga` carries its `Definition` and its `Steps`. `ExecuteNextStepAsync` reads `saga.Steps` from the saga repository and writes each step through `ISagaStepRepository`, so both must be durable. The orchestrator writes the step first and the saga second, so a crash between the two leaves the saga's embedded step list behind the step store.
+- **Copies.** `InMemorySagaRepository` returns JSON copies, so a caller can mutate a returned `Saga` without changing stored state until `UpdateAsync` is called. Match that, or be deliberate about shared instances.
+- **Missing IDs.** `InMemorySagaRepository.UpdateAsync` returns `null` for an unknown ID, and `CreateAsync` throws `InvalidOperationException` for a duplicate ID. Match that behaviour so the orchestrator sees the same results from your store.
+
+### Plugging a store into DI
+
+`AddSagaOrchestrator()` registers the in-memory repositories and the services. Call `Replace` after it, because a registration made before it is overridden by the in-memory one.
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using SagaOrchestrator.Application.Services;
+using SagaOrchestrator.Configuration;
+using SagaOrchestrator.Data.Repositories;
+
+var services = new ServiceCollection();
+services.AddSagaOrchestrator();
+
+services.Replace(ServiceDescriptor.Singleton<ISagaRepository, SqlSagaRepository>());
+services.Replace(ServiceDescriptor.Singleton<ISagaStepRepository, SqlSagaStepRepository>());
+services.Replace(ServiceDescriptor.Singleton<ICompensationTransactionRepository, SqlCompensationTransactionRepository>());
+
+var provider = services.BuildServiceProvider();
+```
+
+`ISagaDefinitionRepository` can be replaced the same way if your code uses `SagaDefinitionService`. In an ASP.NET Core or generic host, make the same registrations on `builder.Services`.
+
+### Recovering in-flight sagas
+
+The library does not rehydrate sagas on startup. `SagaOrchestrationService` has no startup scan, and `SagaTimeoutWorker` only handles timeouts and stale-saga events. Recovery is host code that runs once at startup, after the host is built and before it accepts new sagas.
+
+Run recovery before the background workers start. `SagaTimeoutWorker` aborts any `Running` or `Compensating` saga whose age exceeds its `TimeoutSeconds`, so a long outage can cause sagas to be aborted before you reach them.
+
+```csharp
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using SagaOrchestrator.Application.Services;
+using SagaOrchestrator.Core.Domain.Enums;
+using SagaOrchestrator.Data.Repositories;
+
+public static class SagaRecovery
+{
+    public static async Task RecoverInFlightSagasAsync(
+        ISagaRepository sagas,
+        ISagaStepRepository steps,
+        SagaOrchestrationService orchestration)
+    {
+        var inFlight = await sagas.GetByStatusAsync(SagaStatus.Running);
+        inFlight.AddRange(await sagas.GetByStatusAsync(SagaStatus.Failed));
+        inFlight.AddRange(await sagas.GetByStatusAsync(SagaStatus.Compensating));
+
+        foreach (var candidate in inFlight)
+        {
+            var saga = await orchestration.GetSagaAsync(candidate.Id);
+
+            if (saga.Status == SagaStatus.Running)
+            {
+                // ExecuteNextStepAsync only picks Pending and WaitingForRetry steps. A step left
+                // Executing or Failed would be skipped, and if it is the last unfinished step the
+                // saga is marked Completed. Resolve those steps before resuming.
+                foreach (var step in saga.Steps.Where(s => s.Status is SagaStepStatus.Executing or SagaStepStatus.Failed))
+                {
+                    if (step.Status == SagaStepStatus.Executing)
+                        step.Fail("Interrupted by process restart");
+
+                    if (step.CanRetry())
+                        step.PrepareForRetry();
+                    else
+                        saga.Fail($"Step '{step.Name}' did not finish and has no retries left");
+
+                    await steps.UpdateAsync(step);
+                }
+                await sagas.UpdateAsync(saga);
+
+                while (saga.Status == SagaStatus.Running)
+                {
+                    await orchestration.ExecuteNextStepAsync(saga.Id);
+                    saga = await orchestration.GetSagaAsync(saga.Id);
+                }
+            }
+
+            // Failed sagas begin compensation; Compensating sagas resume it.
+            if (saga.Status is SagaStatus.Failed or SagaStatus.Compensating)
+                await orchestration.CompensateSagaAsync(saga.Id);
+        }
+    }
+}
+```
+
+Call it once after the host is built:
+
+```csharp
+await SagaRecovery.RecoverInFlightSagasAsync(
+    provider.GetRequiredService<ISagaRepository>(),
+    provider.GetRequiredService<ISagaStepRepository>(),
+    provider.GetRequiredService<SagaOrchestrationService>());
+```
+
+Keep these constraints in mind:
+
+- **Durable compensations.** A `Compensating` saga reads its remaining work from `ICompensationTransactionRepository`. If that repository is in-memory, a restarted saga finds no rollback records, is marked `Compensated`, and no rollbacks run.
+- **At-least-once steps.** A crash between a step's start and the saga update leaves the saga's embedded step list at its last saved state, so that step runs again on restart. Make step side effects idempotent. Step execution in the library is currently a simulation (`SimulateStepExecutionAsync`), so this applies once you wire in real calls.
+- **Isolation per saga.** Wrap each saga's recovery in a `try`/`catch` in production so one failing saga does not stop the rest.
+- **Cancelled sagas are not recovered.** A cancelled saga keeps `Cancelled` as its status while its rollbacks run and after they finish, so status alone cannot show an unfinished cancel. The snippet above does not pick them up; track that case yourself.
 
 ## SagaIdGenerator
 
