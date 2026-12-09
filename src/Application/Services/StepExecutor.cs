@@ -152,7 +152,12 @@ public class StepExecutor
         return TimeSpan.FromMilliseconds(delayMs);
     }
 
-    private Task ExecuteStepActionAsync(SagaStep step, CancellationToken ct)
+    /// <summary>
+    /// Performs the step's action. Override to supply the real work for a step.
+    /// </summary>
+    /// <param name="step">The step being executed.</param>
+    /// <param name="ct">Token that signals timeout or cancellation of the attempt.</param>
+    protected virtual Task ExecuteStepActionAsync(SagaStep step, CancellationToken ct)
     {
         // Placeholder: in a real implementation this would invoke the step's
         // registered action delegate or send a command to the target service.

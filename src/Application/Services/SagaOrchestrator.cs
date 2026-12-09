@@ -62,10 +62,17 @@ public class SagaOrchestratorService : IDisposable
     /// <summary>
     /// Creates and starts a new saga from the given definition, executing steps sequentially.
     /// </summary>
+    /// <remarks>
+    /// When <paramref name="cancellationToken"/> is cancelled, no further step is scheduled, the step that is
+    /// in flight (if any) is marked as failed, and the steps already completed are compensated using a token that
+    /// is not linked to the caller's token (bounded by <c>CompensationTimeoutSeconds</c>). The saga finishes in
+    /// <see cref="SagaStatus.Cancelled"/>. Cancelling through <see cref="AbortSagaAsync"/> keeps the
+    /// <see cref="SagaStatus.Aborted"/> outcome and does not compensate.
+    /// </remarks>
     /// <param name="definition">The saga definition describing steps and compensation strategy.</param>
     /// <param name="correlationId">Business correlation identifier for tracing.</param>
     /// <param name="cancellationToken">Token to cancel the saga execution.</param>
-    /// <returns>The completed or failed saga instance.</returns>
+    /// <returns>The completed, compensated, cancelled or failed saga instance.</returns>
     public async Task<Saga> StartSagaAsync(
         SagaDefinition definition,
         string correlationId,
@@ -84,6 +91,7 @@ public class SagaOrchestratorService : IDisposable
         };
 
         await _sagaRepository.CreateAsync(saga);
+        await CreateStepsAsync(saga);
         await _sagaStore.SaveSnapshotAsync(saga);
         _logger.LogInformation("Saga {SagaId} created with correlation {CorrelationId}", saga.Id, correlationId);
 
@@ -99,6 +107,7 @@ public class SagaOrchestratorService : IDisposable
             var steps = await _stepRepository.GetBySagaIdAsync(saga.Id);
             foreach (var step in steps.OrderBy(s => s.Order))
             {
+                // Checked before every step: once cancellation is requested, no new step is scheduled.
                 cts.Token.ThrowIfCancellationRequested();
 
                 var result = await _stepExecutor.ExecuteStepAsync(step, cts.Token);
@@ -108,7 +117,10 @@ public class SagaOrchestratorService : IDisposable
                     saga.Status = SagaStatus.Compensating;
                     await _sagaRepository.UpdateAsync(saga);
 
-                    await _compensationHandler.CompensateAsync(saga, steps, cts.Token);
+                    using (var compensationCts = CreateCompensationTokenSource())
+                    {
+                        await _compensationHandler.CompensateAsync(saga, steps, compensationCts.Token);
+                    }
 
                     saga.Status = SagaStatus.Compensated;
                     await _sagaRepository.UpdateAsync(saga);
@@ -121,11 +133,16 @@ public class SagaOrchestratorService : IDisposable
             await _sagaRepository.UpdateAsync(saga);
             _logger.LogInformation("Saga {SagaId} completed successfully", saga.Id);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await CompensateCancelledSagaAsync(saga);
+        }
         catch (OperationCanceledException)
         {
+            // Cancelled through AbortSagaAsync (not by the caller's token): keep the abort outcome.
             saga.Status = SagaStatus.Aborted;
             await _sagaRepository.UpdateAsync(saga);
-            _logger.LogWarning("Saga {SagaId} was cancelled", saga.Id);
+            _logger.LogWarning("Saga {SagaId} was aborted", saga.Id);
         }
         finally
         {
@@ -181,6 +198,64 @@ public class SagaOrchestratorService : IDisposable
         var running = await _sagaRepository.GetByStatusAsync(SagaStatus.Running);
         var compensating = await _sagaRepository.GetByStatusAsync(SagaStatus.Compensating);
         return running.Concat(compensating).ToList();
+    }
+
+    private async Task CreateStepsAsync(Saga saga)
+    {
+        foreach (var stepDef in saga.Definition.Steps.OrderBy(s => s.Order))
+        {
+            var step = new SagaStep
+            {
+                SagaId = saga.Id,
+                MaxRetries = stepDef.MaxRetries,
+                TimeoutSeconds = stepDef.TimeoutSeconds,
+                RetryPolicy = stepDef.RetryPolicy
+            };
+            step.Initialize(stepDef.Name, stepDef.Order, stepDef.ServiceUrl, stepDef.CompensationUrl);
+
+            await _stepRepository.CreateAsync(step);
+        }
+    }
+
+    /// <summary>
+    /// Marks the saga as cancelled and rolls back its completed steps. The in-flight step is failed,
+    /// pending steps stay unexecuted, and the saga keeps <see cref="SagaStatus.Cancelled"/> as its final status.
+    /// </summary>
+    private async Task CompensateCancelledSagaAsync(Saga saga)
+    {
+        saga.Status = SagaStatus.Cancelled;
+        saga.FailureReason = "Cancelled by request";
+        saga.FailedAt = DateTime.UtcNow;
+        await _sagaRepository.UpdateAsync(saga);
+        _logger.LogWarning("Saga {SagaId} cancelled; compensating completed steps", saga.Id);
+
+        var steps = await _stepRepository.GetBySagaIdAsync(saga.Id);
+        foreach (var step in steps.Where(s => s.Status is SagaStepStatus.Executing or SagaStepStatus.WaitingForRetry))
+        {
+            step.Fail("Step cancelled before completion");
+            await _stepRepository.UpdateAsync(step);
+        }
+
+        using var compensationCts = CreateCompensationTokenSource();
+        try
+        {
+            await _compensationHandler.CompensateAsync(saga, steps, compensationCts.Token);
+        }
+        catch (OperationCanceledException) when (compensationCts.IsCancellationRequested)
+        {
+            _logger.LogError("Compensation of cancelled saga {SagaId} exceeded its timeout; some steps may remain uncompensated", saga.Id);
+        }
+    }
+
+    /// <summary>
+    /// Creates a compensation token that is deliberately not linked to the caller's token, so a cancelled saga
+    /// can still roll back. It is bounded by <c>CompensationTimeoutSeconds</c> so compensation cannot hang forever.
+    /// </summary>
+    private CancellationTokenSource CreateCompensationTokenSource()
+    {
+        var compensationCts = new CancellationTokenSource();
+        compensationCts.CancelAfter(TimeSpan.FromSeconds(_options.TimeoutPolicies.CompensationTimeoutSeconds));
+        return compensationCts;
     }
 
     /// <inheritdoc />
