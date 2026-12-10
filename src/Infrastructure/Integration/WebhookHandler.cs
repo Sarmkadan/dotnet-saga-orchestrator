@@ -20,6 +20,7 @@ public interface IWebhookHandler
     Task SubscribeWebhookAsync(string url, string[] eventTypes);
     Task UnsubscribeWebhookAsync(string url);
     Task SendWebhookAsync<T>(string url, T @event) where T : DomainEvent;
+    Task SendWebhookAsync<T>(string url, T @event, CancellationToken cancellationToken) where T : DomainEvent;
     List<WebhookSubscription> GetSubscriptions();
 }
 
@@ -100,13 +101,15 @@ public class WebhookHandler : IWebhookHandler
         _logger.LogInformation("Webhook unsubscribed | Url: {Url}", url);
     }
 
-    public async Task SendWebhookAsync<T>(string url, T @event) where T : DomainEvent
+    public Task SendWebhookAsync<T>(string url, T @event) where T : DomainEvent
+        => SendWebhookAsync(url, @event, CancellationToken.None);
+
+    public async Task SendWebhookAsync<T>(string url, T @event, CancellationToken cancellationToken) where T : DomainEvent
     {
         if (@event == null)
             throw new ArgumentNullException(nameof(@event));
 
         const int maxRetries = 2;
-        HttpResponseMessage? response = null;
         bool success = false;
 
         for (int attempt = 0; attempt <= maxRetries; attempt++)
@@ -115,7 +118,7 @@ public class WebhookHandler : IWebhookHandler
             {
                 // Use the named client configured with resilience policies
                 var client = _httpClientFactory.CreateClient(WebhookHttpClientName);
-                var request = new HttpRequestMessage(HttpMethod.Post, url)
+                using var request = new HttpRequestMessage(HttpMethod.Post, url)
                 {
                     Content = new StringContent(
                         System.Text.Json.JsonSerializer.Serialize(@event),
@@ -123,7 +126,7 @@ public class WebhookHandler : IWebhookHandler
                         JsonContentType)
                 };
 
-                response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 if (response.IsSuccessStatusCode)
                 {
                     success = true;
@@ -137,7 +140,7 @@ public class WebhookHandler : IWebhookHandler
                     if (attempt < maxRetries)
                     {
                         var delay = Math.Pow(RetryBackoffBase, attempt + 1) * RetryBaseDelayMs; // 200, 400, 800 ms
-                        await Task.Delay((int)delay);
+                        await Task.Delay((int)delay, cancellationToken);
                     }
                 }
             }
@@ -149,15 +152,18 @@ public class WebhookHandler : IWebhookHandler
                 if (attempt < maxRetries)
                 {
                     var delay = Math.Pow(RetryBackoffBase, attempt + 1) * RetryBaseDelayMs; // 200, 400, 800 ms
-                    await Task.Delay((int)delay);
+                    await Task.Delay((int)delay, cancellationToken);
                 }
             }
-            finally
+            catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
             {
-                if (response != null)
+                // HttpClient timeout surfaces as TaskCanceledException; the caller's token was not cancelled, so retry.
+                _logger.LogError(ex, "Timeout while delivering webhook | EventType: {EventType}", @event.EventType);
+
+                if (attempt < maxRetries)
                 {
-                    response.Dispose();
-                    response = null;
+                    var delay = Math.Pow(RetryBackoffBase, attempt + 1) * RetryBaseDelayMs; // 200, 400, 800 ms
+                    await Task.Delay((int)delay, cancellationToken);
                 }
             }
         }
