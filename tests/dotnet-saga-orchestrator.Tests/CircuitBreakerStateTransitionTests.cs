@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Xunit;
@@ -103,6 +104,97 @@ public class CircuitBreakerStateTransitionTests
         // Assert
         await probe.Should().ThrowAsync<InvalidOperationException>();
         breaker.GetState("service-a").Should().Be(CircuitBreakerState.Open);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ConcurrentCallDuringHalfOpenProbe_IsRejected()
+    {
+        // Arrange
+        var breaker = new CircuitBreaker(failureThreshold: 1, timeoutSeconds: 0);
+        Func<Task> failingAction = () => throw new InvalidOperationException("failure");
+        Func<Task> tripBreaker = async () => await breaker.ExecuteAsync(failingAction, "service-a");
+        await tripBreaker.Should().ThrowAsync<InvalidOperationException>();
+
+        var probeStarted = new TaskCompletionSource();
+        var releaseProbe = new TaskCompletionSource();
+        var secondCallRan = false;
+
+        // Act
+        var probe = breaker.ExecuteAsync(
+            async _ =>
+            {
+                probeStarted.SetResult();
+                await releaseProbe.Task;
+            },
+            "service-a",
+            CancellationToken.None);
+        await probeStarted.Task;
+
+        bool secondResult;
+        try
+        {
+            secondResult = await breaker.ExecuteAsync(
+                () =>
+                {
+                    secondCallRan = true;
+                    return Task.CompletedTask;
+                },
+                "service-a");
+        }
+        finally
+        {
+            releaseProbe.SetResult();
+        }
+
+        var probeResult = await probe;
+
+        // Assert
+        secondResult.Should().BeFalse();
+        secondCallRan.Should().BeFalse();
+        probeResult.Should().BeTrue();
+        breaker.GetState("service-a").Should().Be(CircuitBreakerState.Closed);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_GenericConcurrentCallDuringHalfOpenProbe_ThrowsInvalidOperationException()
+    {
+        // Arrange
+        var breaker = new CircuitBreaker(failureThreshold: 1, timeoutSeconds: 0);
+        Func<Task> failingAction = () => throw new InvalidOperationException("failure");
+        Func<Task> tripBreaker = async () => await breaker.ExecuteAsync(failingAction, "service-a");
+        await tripBreaker.Should().ThrowAsync<InvalidOperationException>();
+
+        var probeStarted = new TaskCompletionSource();
+        var releaseProbe = new TaskCompletionSource();
+
+        // Act
+        var probe = breaker.ExecuteAsync(
+            async _ =>
+            {
+                probeStarted.SetResult();
+                await releaseProbe.Task;
+                return 1;
+            },
+            "service-a",
+            CancellationToken.None);
+        await probeStarted.Task;
+
+        Func<Task> secondCall = async () => await breaker.ExecuteAsync(() => Task.FromResult(42), "service-a");
+        try
+        {
+            await secondCall.Should().ThrowAsync<InvalidOperationException>()
+                .WithMessage("*Circuit breaker is open*");
+        }
+        finally
+        {
+            releaseProbe.SetResult();
+        }
+
+        var probeResult = await probe;
+
+        // Assert
+        probeResult.Should().Be(1);
+        breaker.GetState("service-a").Should().Be(CircuitBreakerState.Closed);
     }
 
     [Fact]

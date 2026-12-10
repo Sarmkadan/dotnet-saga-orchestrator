@@ -173,12 +173,12 @@ public class CircuitBreaker : ICircuitBreaker
         ArgumentNullException.ThrowIfNull(action);
         ArgumentException.ThrowIfNullOrEmpty(identifier);
         cancellationToken.ThrowIfCancellationRequested();
+        // Rejection is checked outside the try so it is not counted as an action failure by RecordFailure.
+        if (!CanExecute(identifier))
+            throw new InvalidOperationException($"Circuit breaker is open for {identifier}");
+
         try
         {
-            var canExecute = CanExecute(identifier);
-            if (!canExecute)
-                throw new InvalidOperationException($"Circuit breaker is open for {identifier}");
-
             var result = await action(cancellationToken);
             RecordSuccess(identifier);
             return result;
@@ -250,6 +250,9 @@ public class CircuitBreaker : ICircuitBreaker
                 {
                     metrics.State = CircuitBreakerState.HalfOpen;
                     metrics.FailureCount = 0;
+                    // The caller that performs this transition is the single probe; mark it in flight
+                    // so concurrent callers see the HalfOpen probe as taken.
+                    metrics.ExecutionInProgress = 1;
                     _logger?.LogCircuitBreakerStateChanged(
                         identifier,
                         "Open -> HalfOpen",
@@ -356,17 +359,20 @@ public class CircuitBreaker : ICircuitBreaker
     /// </summary>
     public int EvictStaleEntries(TimeSpan maxIdleTime)
     {
-        var cutoff = DateTime.UtcNow - maxIdleTime;
-        var staleKeys = _metrics
-            .Where(kvp => kvp.Value.LastAccessedAt < cutoff && kvp.Value.State == CircuitBreakerState.Closed)
-            .Select(kvp => kvp.Key)
-            .ToList();
-
-        foreach (var key in staleKeys)
+        lock (_lock)
         {
-            _metrics.TryRemove(key, out _);
-        }
+            var cutoff = DateTime.UtcNow - maxIdleTime;
+            var staleKeys = _metrics
+                .Where(kvp => kvp.Value.LastAccessedAt < cutoff && kvp.Value.State == CircuitBreakerState.Closed)
+                .Select(kvp => kvp.Key)
+                .ToList();
 
-        return staleKeys.Count;
+            foreach (var key in staleKeys)
+            {
+                _metrics.TryRemove(key, out _);
+            }
+
+            return staleKeys.Count;
+        }
     }
 }
