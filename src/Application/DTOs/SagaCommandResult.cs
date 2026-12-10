@@ -184,4 +184,10 @@ public class HealthCheckResponse
 
     [JsonPropertyName("totalSagas")]
     public int TotalSagas { get; set; }
+
+    [JsonPropertyName("workerLastPollUtc")]
+    public DateTime? WorkerLastPollUtc { get; set; }
+
+    [JsonPropertyName("workerIsStuck")]
+    public bool WorkerIsStuck { get; set; }
 }

@@ -132,6 +132,9 @@ public class WorkerPolicies
     public int EventProcessingWorkerIntervalSeconds { get; set; } = 10;
 
     public int MaxEventsToKeep { get; set; } = 10000;
+    public int RecentEventsBatchSize { get; set; } = 100;
+    public int MaxRetries { get; set; } = 3;
+    public int RetryDelayMs { get; set; } = 2000;
 }
 
 public class WebhookPolicies

@@ -7,6 +7,7 @@
 using Microsoft.Extensions.Logging;
 using SagaOrchestrator.Application.DTOs;
 using SagaOrchestrator.Data.Repositories;
+using SagaOrchestrator.Infrastructure.BackgroundWorkers;
 using SagaOrchestrator.Infrastructure.Integration;
 
 namespace SagaOrchestrator.Application.Services;
@@ -27,15 +28,18 @@ public class HealthCheckService : IHealthCheckService
     private readonly IServiceRegistry _serviceRegistry;
     private readonly ILogger<HealthCheckService> _logger;
     private readonly DateTime _startTime;
+    private readonly EventProcessingWorker? _eventProcessingWorker;
 
     public HealthCheckService(
         ISagaRepository sagaRepository,
         IServiceRegistry serviceRegistry,
-        ILogger<HealthCheckService> logger)
+        ILogger<HealthCheckService> logger,
+        EventProcessingWorker? eventProcessingWorker = null)
     {
         _sagaRepository = sagaRepository ?? throw new ArgumentNullException(nameof(sagaRepository));
         _serviceRegistry = serviceRegistry ?? throw new ArgumentNullException(nameof(serviceRegistry));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _eventProcessingWorker = eventProcessingWorker;
         _startTime = DateTime.UtcNow;
     }
 
@@ -50,13 +54,22 @@ public class HealthCheckService : IHealthCheckService
 
             var status = unhealthyServices > 0 ? "degraded" : "healthy";
 
+            // Check worker health
+            var workerHealth = GetWorkerHealthStatus();
+            if (workerHealth.IsStuck)
+            {
+                status = "degraded";
+            }
+
             return new HealthCheckResponse
             {
                 Status = status,
                 Timestamp = DateTime.UtcNow,
                 Uptime = DateTime.UtcNow - _startTime,
                 ActiveSagas = activeSagas,
-                TotalSagas = allSagas.Count
+                TotalSagas = allSagas.Count,
+                WorkerLastPollUtc = workerHealth.LastPollUtc,
+                WorkerIsStuck = workerHealth.IsStuck
             };
         }
         catch (Exception ex)
@@ -69,6 +82,26 @@ public class HealthCheckService : IHealthCheckService
                 Uptime = DateTime.UtcNow - _startTime
             };
         }
+    }
+
+    private (DateTime? LastPollUtc, bool IsStuck) GetWorkerHealthStatus()
+    {
+        if (_eventProcessingWorker == null)
+        {
+            return (null, false);
+        }
+
+        var lastPoll = _eventProcessingWorker.LastSuccessfulPollUtc;
+        if (lastPoll == DateTime.MinValue)
+        {
+            return (null, false); // Worker hasn't completed a poll yet
+        }
+
+        var timeSinceLastPoll = DateTime.UtcNow - lastPoll;
+        // Consider worker stuck if no successful poll for 2x the check interval (default 20 seconds)
+        var isStuck = timeSinceLastPoll > TimeSpan.FromSeconds(20);
+
+        return (lastPoll, isStuck);
     }
 
     public async Task<Dictionary<string, object>> GetMetricsAsync()

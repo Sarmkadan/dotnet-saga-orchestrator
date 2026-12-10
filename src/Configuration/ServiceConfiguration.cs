@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using SagaOrchestrator.Application.Services;
 using SagaOrchestrator.Data.Repositories;
+using SagaOrchestrator.Infrastructure.BackgroundWorkers;
 using SagaOrchestrator.Infrastructure.Logging;
 using SagaOrchestrator.Infrastructure.Serialization;
 
@@ -34,6 +35,7 @@ public static class ServiceConfiguration
         services.AddSingleton<ISagaStepRepository, InMemorySagaStepRepository>();
         services.AddSingleton<ICompensationTransactionRepository, InMemoryCompensationTransactionRepository>();
         services.AddSingleton<ISagaDefinitionRepository, InMemorySagaDefinitionRepository>();
+        services.AddSingleton<IDeadLetterSink, InMemoryDeadLetterSink>();
 
         // Default options unless the caller already configured them via the overload
         services.TryAddSingleton(new SagaOptions());
@@ -45,6 +47,9 @@ public static class ServiceConfiguration
         services.AddSingleton<CompensationService>();
         services.AddSingleton<SagaOrchestrationService>();
         services.AddSingleton<IMetricsService, MetricsService>();
+
+        // Register background workers
+        services.AddHostedService<EventProcessingWorker>();
 
         return services;
     }
