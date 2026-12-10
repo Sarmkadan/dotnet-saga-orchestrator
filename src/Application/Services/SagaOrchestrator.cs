@@ -127,10 +127,25 @@ public class SagaOrchestratorService : IDisposable
 
                     using (var compensationCts = CreateCompensationTokenSource())
                     {
-                        await _compensationHandler.CompensateAsync(saga, steps, compensationCts.Token);
+                        try
+                        {
+                            var failedCompensations = await _compensationHandler.CompensateAsync(saga, steps, compensationCts.Token);
+                            if (failedCompensations > 0)
+                            {
+                                saga.Fail($"{failedCompensations} step compensation(s) failed");
+                            }
+                            else
+                            {
+                                saga.Status = SagaStatus.Compensated;
+                            }
+                        }
+                        catch (OperationCanceledException) when (compensationCts.IsCancellationRequested)
+                        {
+                            _logger.LogError("Compensation of saga {SagaId} exceeded its timeout; some steps may remain uncompensated", saga.Id);
+                            saga.Fail("Compensation exceeded its timeout");
+                        }
                     }
 
-                    saga.Status = SagaStatus.Compensated;
                     await _sagaRepository.UpdateAsync(saga);
                     return saga;
                 }
@@ -256,7 +271,11 @@ public class SagaOrchestratorService : IDisposable
         using var compensationCts = CreateCompensationTokenSource();
         try
         {
-            await _compensationHandler.CompensateAsync(saga, steps, compensationCts.Token);
+            var failedCompensations = await _compensationHandler.CompensateAsync(saga, steps, compensationCts.Token);
+            if (failedCompensations > 0)
+            {
+                _logger.LogWarning("Saga {SagaId} ended as {Status} with {FailedCount} failed compensation(s)", saga.Id, status, failedCompensations);
+            }
         }
         catch (OperationCanceledException) when (compensationCts.IsCancellationRequested)
         {

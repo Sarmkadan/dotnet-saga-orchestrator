@@ -49,8 +49,12 @@ public class CompensationHandler
     /// </summary>
     /// <param name="saga">The saga that requires compensation.</param>
     /// <param name="steps">All steps of the saga.</param>
-    /// <param name="cancellationToken">Token to cancel compensation.</param>
-    public async Task CompensateAsync(Saga saga, List<SagaStep> steps, CancellationToken cancellationToken = default)
+    /// <param name="cancellationToken">Token to cancel compensation. Checked before each step is started.</param>
+    /// <returns>The number of steps whose compensation failed; 0 when every compensation succeeded.</returns>
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="cancellationToken"/> was cancelled; steps not yet started are left uncompensated.
+    /// </exception>
+    public async Task<int> CompensateAsync(Saga saga, List<SagaStep> steps, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(saga);
         ArgumentNullException.ThrowIfNull(steps);
@@ -66,12 +70,10 @@ public class CompensationHandler
 
         if (strategy == CompensationStrategy.Parallel)
         {
-            await CompensateParallelAsync(saga.Id, ordered, cancellationToken);
+            return await CompensateParallelAsync(saga.Id, ordered, cancellationToken);
         }
-        else
-        {
-            await CompensateSequentialAsync(saga.Id, ordered, cancellationToken);
-        }
+
+        return await CompensateSequentialAsync(saga.Id, ordered, cancellationToken);
     }
 
     /// <summary>
@@ -116,8 +118,9 @@ public class CompensationHandler
         _logger.LogDebug("Compensation recorded for step {StepId}: success={Success}", step.Id, success);
     }
 
-    private async Task CompensateSequentialAsync(string sagaId, List<SagaStep> steps, CancellationToken ct)
+    private async Task<int> CompensateSequentialAsync(string sagaId, List<SagaStep> steps, CancellationToken ct)
     {
+        var failed = 0;
         foreach (var step in steps)
         {
             ct.ThrowIfCancellationRequested();
@@ -129,29 +132,39 @@ public class CompensationHandler
             }
             catch (Exception ex)
             {
+                failed++;
+                step.Status = SagaStepStatus.Completed;
                 _logger.LogError(ex, "Compensation failed for step {StepId} in saga {SagaId}", step.Id, sagaId);
                 await RecordCompensationAsync(sagaId, step, false, ex.Message);
             }
         }
+
+        return failed;
     }
 
-    private async Task CompensateParallelAsync(string sagaId, List<SagaStep> steps, CancellationToken ct)
+    private async Task<int> CompensateParallelAsync(string sagaId, List<SagaStep> steps, CancellationToken ct)
     {
         var tasks = steps.Select(async step =>
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
                 step.Status = SagaStepStatus.Compensated;
                 await _stepRepository.UpdateAsync(step);
                 await RecordCompensationAsync(sagaId, step, true);
+                return true;
             }
             catch (Exception ex)
             {
+                step.Status = SagaStepStatus.Completed;
                 _logger.LogError(ex, "Parallel compensation failed for step {StepId}", step.Id);
                 await RecordCompensationAsync(sagaId, step, false, ex.Message);
+                return false;
             }
         });
 
-        await Task.WhenAll(tasks);
+        var succeeded = await Task.WhenAll(tasks);
+        ct.ThrowIfCancellationRequested();
+        return succeeded.Count(ok => !ok);
     }
 }
