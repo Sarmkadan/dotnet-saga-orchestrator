@@ -34,6 +34,8 @@ public class SagaOrchestratorService : IDisposable
     private readonly ILogger<SagaOrchestratorService> _logger;
     private readonly SagaOptions _options;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeSagas = new();
+    private readonly object _timeoutLock = new();
+    private readonly HashSet<string> _timedOutSagas = new();
     private bool _disposed;
 
     /// <summary>
@@ -57,6 +59,7 @@ public class SagaOrchestratorService : IDisposable
         _sagaStore = sagaStore ?? throw new ArgumentNullException(nameof(sagaStore));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = options?.Value ?? new SagaOptions();
+        _timeoutManager.SetTimeoutCallback(OnSagaTimedOut);
     }
 
     /// <summary>
@@ -67,7 +70,9 @@ public class SagaOrchestratorService : IDisposable
     /// in flight (if any) is marked as failed, and the steps already completed are compensated using a token that
     /// is not linked to the caller's token (bounded by <c>CompensationTimeoutSeconds</c>). The saga finishes in
     /// <see cref="SagaStatus.Cancelled"/>. Cancelling through <see cref="AbortSagaAsync"/> keeps the
-    /// <see cref="SagaStatus.Aborted"/> outcome and does not compensate.
+    /// <see cref="SagaStatus.Aborted"/> outcome and does not compensate. A saga still running after
+    /// <c>DefaultSagaTimeoutSeconds</c> (capped at <c>MaxSagaTimeoutSeconds</c>) is cancelled the same way
+    /// and finishes in <see cref="SagaStatus.TimedOut"/>.
     /// </remarks>
     /// <param name="definition">The saga definition describing steps and compensation strategy.</param>
     /// <param name="correlationId">Business correlation identifier for tracing.</param>
@@ -100,7 +105,10 @@ public class SagaOrchestratorService : IDisposable
 
         try
         {
-            _timeoutManager.RegisterSaga(saga.Id, TimeSpan.FromSeconds(_options.TimeoutPolicies.DefaultStepTimeoutSeconds));
+            var sagaTimeoutSeconds = Math.Min(
+                _options.TimeoutPolicies.DefaultSagaTimeoutSeconds,
+                _options.TimeoutPolicies.MaxSagaTimeoutSeconds);
+            _timeoutManager.RegisterSaga(saga.Id, TimeSpan.FromSeconds(sagaTimeoutSeconds));
             saga.Status = SagaStatus.Running;
             await _sagaRepository.UpdateAsync(saga);
 
@@ -135,7 +143,11 @@ public class SagaOrchestratorService : IDisposable
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            await CompensateCancelledSagaAsync(saga);
+            await CompensateInterruptedSagaAsync(saga, SagaStatus.Cancelled, "Cancelled by request");
+        }
+        catch (OperationCanceledException) when (WasTimedOut(saga.Id))
+        {
+            await CompensateInterruptedSagaAsync(saga, SagaStatus.TimedOut, "Saga timeout exceeded");
         }
         catch (OperationCanceledException)
         {
@@ -146,7 +158,12 @@ public class SagaOrchestratorService : IDisposable
         }
         finally
         {
-            _activeSagas.TryRemove(saga.Id, out _);
+            lock (_timeoutLock)
+            {
+                _activeSagas.TryRemove(saga.Id, out _);
+                _timedOutSagas.Remove(saga.Id);
+            }
+            cts.Dispose();
             _timeoutManager.UnregisterSaga(saga.Id);
             await _sagaStore.SaveSnapshotAsync(saga);
         }
@@ -218,16 +235,16 @@ public class SagaOrchestratorService : IDisposable
     }
 
     /// <summary>
-    /// Marks the saga as cancelled and rolls back its completed steps. The in-flight step is failed,
-    /// pending steps stay unexecuted, and the saga keeps <see cref="SagaStatus.Cancelled"/> as its final status.
+    /// Marks an interrupted saga with the given terminal status and rolls back its completed steps. The in-flight
+    /// step is failed, pending steps stay unexecuted, and the saga keeps <paramref name="status"/> as its final status.
     /// </summary>
-    private async Task CompensateCancelledSagaAsync(Saga saga)
+    private async Task CompensateInterruptedSagaAsync(Saga saga, SagaStatus status, string reason)
     {
-        saga.Status = SagaStatus.Cancelled;
-        saga.FailureReason = "Cancelled by request";
+        saga.Status = status;
+        saga.FailureReason = reason;
         saga.FailedAt = DateTime.UtcNow;
         await _sagaRepository.UpdateAsync(saga);
-        _logger.LogWarning("Saga {SagaId} cancelled; compensating completed steps", saga.Id);
+        _logger.LogWarning("Saga {SagaId} ended as {Status}; compensating completed steps", saga.Id, status);
 
         var steps = await _stepRepository.GetBySagaIdAsync(saga.Id);
         foreach (var step in steps.Where(s => s.Status is SagaStepStatus.Executing or SagaStepStatus.WaitingForRetry))
@@ -244,6 +261,40 @@ public class SagaOrchestratorService : IDisposable
         catch (OperationCanceledException) when (compensationCts.IsCancellationRequested)
         {
             _logger.LogError("Compensation of cancelled saga {SagaId} exceeded its timeout; some steps may remain uncompensated", saga.Id);
+        }
+    }
+
+    /// <summary>
+    /// Invoked by <see cref="TimeoutManager"/> when a saga exceeds its timeout. Records the timeout and cancels the
+    /// saga's execution token so the running <see cref="StartSagaAsync"/> compensates and finishes as TimedOut.
+    /// Does nothing if the saga has already finished.
+    /// </summary>
+    private void OnSagaTimedOut(string sagaId)
+    {
+        CancellationTokenSource? cts;
+        lock (_timeoutLock)
+        {
+            if (!_activeSagas.TryGetValue(sagaId, out cts))
+                return;
+            _timedOutSagas.Add(sagaId);
+        }
+
+        _logger.LogWarning("Saga {SagaId} exceeded its timeout; cancelling execution", sagaId);
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The saga finished and disposed its token between the lookup and the cancel.
+        }
+    }
+
+    private bool WasTimedOut(string sagaId)
+    {
+        lock (_timeoutLock)
+        {
+            return _timedOutSagas.Contains(sagaId);
         }
     }
 

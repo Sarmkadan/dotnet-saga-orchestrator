@@ -51,9 +51,9 @@ public class SagaOrchestratorServiceCancellationTests
     /// </summary>
     private sealed class Harness : IDisposable
     {
-        public Harness(Func<SagaStep, CancellationToken, Task> stepAction)
+        public Harness(Func<SagaStep, CancellationToken, Task> stepAction, SagaOptions? sagaOptions = null)
         {
-            var options = Options.Create(new SagaOptions());
+            var options = Options.Create(sagaOptions ?? new SagaOptions());
             SagaRepository = new InMemorySagaRepository();
             StepRepository = new InMemorySagaStepRepository();
             CompensationRepository = new InMemoryCompensationTransactionRepository();
@@ -221,5 +221,40 @@ public class SagaOrchestratorServiceCancellationTests
         var steps = (await harness.StepRepository.GetBySagaIdAsync(saga.Id)).ToDictionary(s => s.Name);
         steps["First"].Status.Should().Be(SagaStepStatus.Completed);
         (await harness.CompensationRepository.GetBySagaIdAsync(saga.Id)).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// A saga still running after the saga-level timeout (1s) is cancelled: the in-flight step is failed, the
+    /// completed first step is compensated, the third step never starts, and the saga ends as TimedOut.
+    /// </summary>
+    [Fact]
+    public async Task StartSagaAsync_SagaTimeoutElapsed_CompensatesCompletedStepsAndMarksTimedOut()
+    {
+        var options = new SagaOptions();
+        options.TimeoutPolicies.DefaultSagaTimeoutSeconds = 1;
+
+        Task Action(SagaStep step, CancellationToken ct)
+        {
+            if (step.Name != "Second")
+                return Task.CompletedTask;
+
+            return Task.Delay(Timeout.Infinite, ct);
+        }
+
+        using var harness = new Harness(Action, options);
+        var saga = await harness.Service
+            .StartSagaAsync(CreateDefinition("First", "Second", "Third"), "corr-timeout", CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        saga.Status.Should().Be(SagaStatus.TimedOut);
+        harness.Executor.ExecutedSteps.Should().Equal("First", "Second");
+
+        var steps = (await harness.StepRepository.GetBySagaIdAsync(saga.Id)).ToDictionary(s => s.Name);
+        steps["First"].Status.Should().Be(SagaStepStatus.Compensated);
+        steps["Second"].Status.Should().Be(SagaStepStatus.Failed);
+        steps["Third"].Status.Should().Be(SagaStepStatus.Pending);
+
+        var compensations = await harness.CompensationRepository.GetBySagaIdAsync(saga.Id);
+        compensations.Should().ContainSingle(c => c.StepId == steps["First"].Id && c.Status == CompensationStatus.Completed);
     }
 }
