@@ -51,7 +51,10 @@ public class StepExecutor
     {
         ArgumentNullException.ThrowIfNull(step);
 
-        var maxRetries = _options.RetryPolicies.DefaultMaxRetries;
+        var maxRetries = step.MaxRetries > 0 ? step.MaxRetries : _options.RetryPolicies.DefaultMaxRetries;
+        var timeoutSeconds = Math.Min(
+            step.TimeoutSeconds > 0 ? step.TimeoutSeconds : _options.TimeoutPolicies.DefaultStepTimeoutSeconds,
+            _options.TimeoutPolicies.MaxStepTimeoutSeconds);
         var attempt = 0;
 
         while (attempt <= maxRetries)
@@ -68,9 +71,8 @@ public class StepExecutor
                 _logger.LogDebug("Executing step {StepId} (attempt {Attempt}/{MaxRetries})",
                     step.Id, attempt, maxRetries + 1);
 
-                var timeout = TimeSpan.FromSeconds(_options.TimeoutPolicies.DefaultStepTimeoutSeconds);
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutCts.CancelAfter(timeout);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
 
                 var sw = Stopwatch.StartNew();
                 await ExecuteStepActionAsync(step, timeoutCts.Token);
@@ -87,7 +89,17 @@ public class StepExecutor
             {
                 _logger.LogWarning("Step {StepId} timed out on attempt {Attempt}", step.Id, attempt);
                 step.Status = SagaStepStatus.TimedOut;
-                await _stepRepository.UpdateAsync(step);
+
+                if (attempt <= maxRetries)
+                {
+                    await _stepRepository.UpdateAsync(step);
+                    await Task.Delay(CalculateRetryDelay(attempt), cancellationToken);
+                }
+                else
+                {
+                    step.ErrorMessage = $"Step timed out after {timeoutSeconds} seconds on attempt {attempt}";
+                    await _stepRepository.UpdateAsync(step);
+                }
             }
             catch (OperationCanceledException)
             {
