@@ -5,6 +5,7 @@
 // =============================================================================
 
 using Microsoft.Extensions.DependencyInjection;
+using SagaOrchestrator.Core.Utilities;
 using SagaOrchestrator.Infrastructure.Resilience;
 
 namespace SagaOrchestrator.Configuration;
@@ -52,7 +53,12 @@ public sealed record InfrastructureConfiguration(
 
         if (EnableHttpClients)
         {
-            services.AddTransient<PolicyHttpMessageHandler>();
+            services.AddTransient<PolicyHttpMessageHandler>(sp =>
+            {
+                var circuitBreaker = sp.GetRequiredService<ICircuitBreaker>();
+                var retryPolicy = new RetryPolicy(maxRetries: 3, initialDelayMs: 200, backoffMultiplier: 2.0, maxDelayMs: 10_000, useJitter: true);
+                return new PolicyHttpMessageHandler(circuitBreaker, retryPolicy);
+            });
             services.AddHttpClient("webhook")
                 .AddHttpMessageHandler<PolicyHttpMessageHandler>()
                 .ConfigureHttpClient(options =>

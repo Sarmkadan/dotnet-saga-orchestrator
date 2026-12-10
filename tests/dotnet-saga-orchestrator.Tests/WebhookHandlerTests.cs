@@ -2,10 +2,13 @@
 
 using System.Net;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
+using SagaOrchestrator.Core.Utilities;
 using SagaOrchestrator.Infrastructure.Events;
 using SagaOrchestrator.Infrastructure.Integration;
+using SagaOrchestrator.Infrastructure.Resilience;
 using Xunit;
 
 namespace SagaOrchestrator.Tests;
@@ -21,13 +24,30 @@ public class WebhookHandlerTests : IDisposable
 
     private readonly ScriptedHttpMessageHandler _handler = new();
     private readonly HttpClient _httpClient;
+    private readonly IHttpClientFactory _httpClientFactory;
     private readonly WebhookHandler _sut;
 
     public WebhookHandlerTests()
     {
         _httpClient = new HttpClient(_handler, disposeHandler: false);
+
+        // Create a real IHttpClientFactory using the BCL implementation with PolicyHttpMessageHandler
+        var services = new ServiceCollection();
+        services.AddSingleton<ICircuitBreaker>(new CircuitBreaker());
+        services.AddTransient<SagaOrchestrator.Infrastructure.Resilience.PolicyHttpMessageHandler>(sp =>
+        {
+            var circuitBreaker = sp.GetRequiredService<ICircuitBreaker>();
+            var retryPolicy = new RetryPolicy(maxRetries: 3, initialDelayMs: 200, backoffMultiplier: 2.0, maxDelayMs: 10_000, useJitter: true);
+            return new SagaOrchestrator.Infrastructure.Resilience.PolicyHttpMessageHandler(circuitBreaker, retryPolicy);
+        });
+        services.AddHttpClient("webhook")
+            .ConfigurePrimaryHttpMessageHandler(() => _handler)
+            .AddHttpMessageHandler<SagaOrchestrator.Infrastructure.Resilience.PolicyHttpMessageHandler>();
+        var provider = services.BuildServiceProvider();
+        _httpClientFactory = provider.GetRequiredService<IHttpClientFactory>();
+
         _sut = new WebhookHandler(
-            new StubHttpClientFactory(_httpClient),
+            _httpClientFactory,
             Substitute.For<IEventBus>(),
             NullLogger<WebhookHandler>.Instance);
     }
@@ -94,9 +114,10 @@ public class WebhookHandlerTests : IDisposable
     }
 
     [Fact]
-    public async Task SendWebhookAsync_PersistentServerErrors_ThrowsHttpRequestExceptionAfterThreeAttempts()
+    public async Task SendWebhookAsync_PersistentServerErrors_ThrowsHttpRequestExceptionAfterThreeRetries()
     {
-        for (int i = 0; i < 3; i++)
+        // MaxRetries = 3 means 4 total attempts (1 initial + 3 retries)
+        for (int i = 0; i < 4; i++)
         {
             _handler.Enqueue(_ => Respond(HttpStatusCode.InternalServerError));
         }
@@ -104,7 +125,7 @@ public class WebhookHandlerTests : IDisposable
         var act = () => _sut.SendWebhookAsync(TestUrl, new WebhookTestEvent());
 
         await act.Should().ThrowAsync<HttpRequestException>();
-        _handler.CallCount.Should().Be(3);
+        _handler.CallCount.Should().Be(4);
     }
 
     private static HttpResponseMessage Respond(HttpStatusCode statusCode)
@@ -119,18 +140,6 @@ public class WebhookHandlerTests : IDisposable
 
     private sealed class WebhookTestEvent : DomainEvent
     {
-    }
-
-    private sealed class StubHttpClientFactory : IHttpClientFactory
-    {
-        private readonly HttpClient _client;
-
-        public StubHttpClientFactory(HttpClient client)
-        {
-            _client = client;
-        }
-
-        public HttpClient CreateClient(string name) => _client;
     }
 
     private sealed class ScriptedHttpMessageHandler : HttpMessageHandler

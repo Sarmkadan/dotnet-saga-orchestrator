@@ -8,6 +8,7 @@ using Microsoft.Extensions.Http;
 using Microsoft.Extensions.Logging;
 using SagaOrchestrator.Core.Extensions;
 using SagaOrchestrator.Infrastructure.Events;
+using SagaOrchestrator.Infrastructure.Resilience;
 
 namespace SagaOrchestrator.Infrastructure.Integration;
 
@@ -34,8 +35,6 @@ public class WebhookHandler : IWebhookHandler
 
     private const string WebhookHttpClientName = "webhook";
     private const string JsonContentType = "application/json";
-    private const int RetryBackoffBase = 2;
-    private const int RetryBaseDelayMs = 100;
 
     public WebhookHandler(
         IHttpClientFactory httpClientFactory,
@@ -109,66 +108,22 @@ public class WebhookHandler : IWebhookHandler
         if (@event == null)
             throw new ArgumentNullException(nameof(@event));
 
-        const int maxRetries = 2;
-        bool success = false;
-
-        for (int attempt = 0; attempt <= maxRetries; attempt++)
+        // Use the named client configured with resilience policies (retry + circuit breaker)
+        var client = _httpClientFactory.CreateClient(WebhookHttpClientName);
+        using var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
-            try
-            {
-                // Use the named client configured with resilience policies
-                var client = _httpClientFactory.CreateClient(WebhookHttpClientName);
-                using var request = new HttpRequestMessage(HttpMethod.Post, url)
-                {
-                    Content = new StringContent(
-                        System.Text.Json.JsonSerializer.Serialize(@event),
-                        System.Text.Encoding.UTF8,
-                        JsonContentType)
-                };
+            Content = new StringContent(
+                System.Text.Json.JsonSerializer.Serialize(@event),
+                System.Text.Encoding.UTF8,
+                JsonContentType)
+        };
 
-                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-                if (response.IsSuccessStatusCode)
-                {
-                    success = true;
-                    break;
-                }
-                else
-                {
-                    _logger.LogWarning("Webhook delivery failed with status {StatusCode} | Url: {Url}, EventType: {EventType}",
-                        response.StatusCode, url, @event.EventType);
+        // Webhook POSTs are not inherently idempotent; flag as retryable since the caller
+        // handles deduplication via event IDs and the circuit breaker prevents cascade failures.
+        request.AllowRetry();
 
-                    if (attempt < maxRetries)
-                    {
-                        var delay = Math.Pow(RetryBackoffBase, attempt + 1) * RetryBaseDelayMs; // 200, 400, 800 ms
-                        await Task.Delay((int)delay, cancellationToken);
-                    }
-                }
-            }
-            catch (HttpRequestException ex)
-            {
-                _logger.LogError(ex, "HttpRequestException while delivering webhook | Url: {Url}, EventType: {EventType}",
-                    url, @event.EventType);
-
-                if (attempt < maxRetries)
-                {
-                    var delay = Math.Pow(RetryBackoffBase, attempt + 1) * RetryBaseDelayMs; // 200, 400, 800 ms
-                    await Task.Delay((int)delay, cancellationToken);
-                }
-            }
-            catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
-            {
-                // HttpClient timeout surfaces as TaskCanceledException; the caller's token was not cancelled, so retry.
-                _logger.LogError(ex, "Timeout while delivering webhook | EventType: {EventType}", @event.EventType);
-
-                if (attempt < maxRetries)
-                {
-                    var delay = Math.Pow(RetryBackoffBase, attempt + 1) * RetryBaseDelayMs; // 200, 400, 800 ms
-                    await Task.Delay((int)delay, cancellationToken);
-                }
-            }
-        }
-
-        if (success)
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (response.IsSuccessStatusCode)
         {
             _logger.LogInformation(
                 "Webhook delivered successfully | Url: {Url}, EventType: {EventType}",
@@ -176,7 +131,9 @@ public class WebhookHandler : IWebhookHandler
         }
         else
         {
-            throw new HttpRequestException($"Failed to deliver webhook after {maxRetries} retries.");
+            _logger.LogWarning("Webhook delivery failed with status {StatusCode} | Url: {Url}, EventType: {EventType}",
+                response.StatusCode, url, @event.EventType);
+            throw new HttpRequestException($"Webhook delivery failed with status {response.StatusCode}.");
         }
     }
 
