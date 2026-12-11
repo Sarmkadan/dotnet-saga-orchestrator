@@ -5,6 +5,7 @@
 // =============================================================================
 
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using SagaOrchestrator.Core.Utilities;
 using SagaOrchestrator.Infrastructure.Resilience;
 
@@ -101,6 +102,12 @@ public sealed record InfrastructureConfiguration(
 
         if (EnableBackgroundWorkers)
         {
+            services.TryAddSingleton<global::SagaOrchestrator.Application.Services.SagaStore>(sp =>
+                new global::SagaOrchestrator.Application.Services.SagaStore(
+                    sp.GetRequiredService<global::SagaOrchestrator.Data.Repositories.ISagaRepository>(),
+                    sp.GetRequiredService<global::SagaOrchestrator.Data.Repositories.ISagaStepRepository>(),
+                    sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<global::SagaOrchestrator.Application.Services.SagaStore>>(),
+                    Microsoft.Extensions.Options.Options.Create(sp.GetRequiredService<global::SagaOrchestrator.Configuration.SagaOptions>())));
             services.AddHostedService<global::SagaOrchestrator.Infrastructure.BackgroundWorkers.SagaTimeoutWorker>();
             services.AddHostedService<global::SagaOrchestrator.Infrastructure.BackgroundWorkers.CompensationWorker>();
         }

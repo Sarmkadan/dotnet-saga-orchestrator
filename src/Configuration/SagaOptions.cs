@@ -135,6 +135,23 @@ public class WorkerPolicies
     public int RecentEventsBatchSize { get; set; } = 100;
     public int MaxRetries { get; set; } = 3;
     public int RetryDelayMs { get; set; } = 2000;
+
+    /// <summary>
+    /// Maximum number of snapshots kept per saga. When exceeded, the oldest snapshots are dropped.
+    /// Values below 1 are treated as 1.
+    /// </summary>
+    public int MaxSnapshotsPerSaga { get; set; } = 50;
+
+    /// <summary>
+    /// Age in minutes after which a terminal saga's snapshot history is purged.
+    /// Only sagas in a terminal status (Completed, Failed, Compensated, Aborted, TimedOut, Cancelled) are purged.
+    /// </summary>
+    public int SnapshotRetentionMinutes { get; set; } = 1440;
+
+    /// <summary>
+    /// Interval in minutes between snapshot purge runs performed by the timeout worker.
+    /// </summary>
+    public int SnapshotPurgeIntervalMinutes { get; set; } = 60;
 }
 
 public class WebhookPolicies

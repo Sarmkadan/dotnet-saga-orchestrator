@@ -11,7 +11,9 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using SagaOrchestrator.Application.Services;
+using SagaOrchestrator.Configuration;
 using SagaOrchestrator.Core.Domain.Enums;
 using SagaOrchestrator.Core.Domain.Models;
 using SagaOrchestrator.Data.Repositories;
@@ -179,6 +181,108 @@ public class SagaStoreTests
 
         stats.Values.Should().OnlyContain(v => v == 0);
         stats.Keys.Should().BeEquivalentTo(new[] { "total", "completed", "failed", "avg_duration_ms" });
+    }
+
+    [Fact]
+    public async Task SaveSnapshotAsync_ExceedsMaxSnapshotsPerSaga_DropsOldestSnapshots()
+    {
+        // Arrange
+        var sagas = new InMemorySagaRepository();
+        var options = new SagaOptions();
+        options.WorkerPolicies.MaxSnapshotsPerSaga = 3;
+        var store = new SagaStore(sagas, new InMemorySagaStepRepository(), NullLogger<SagaStore>.Instance, Options.Create(options));
+        await sagas.CreateAsync(CreateSaga("s1", SagaStatus.Pending, BaseTime));
+
+        // Act: five snapshots with distinct statuses, saved in order
+        var statuses = new[] { SagaStatus.Pending, SagaStatus.Initialized, SagaStatus.Running, SagaStatus.Compensating, SagaStatus.Completed };
+        foreach (var status in statuses)
+        {
+            await store.SaveSnapshotAsync(CreateSaga("s1", status, BaseTime));
+        }
+
+        // Assert: only the newest three remain, in chronological order
+        var history = store.GetSnapshotHistory("s1");
+        history.Should().HaveCount(3);
+        history.Select(json => JsonSerializer.Deserialize<Saga>(json)!.Status)
+            .Should().Equal(SagaStatus.Running, SagaStatus.Compensating, SagaStatus.Completed);
+    }
+
+    [Fact]
+    public async Task PurgeOldSnapshotsAsync_TerminalStatuses_PurgesAllOlderTerminalSagas()
+    {
+        // Arrange
+        var (store, sagas, _) = CreateStore();
+        var terminal = new[]
+        {
+            SagaStatus.Completed, SagaStatus.Failed, SagaStatus.Compensated,
+            SagaStatus.Aborted, SagaStatus.TimedOut, SagaStatus.Cancelled
+        };
+
+        foreach (var status in terminal)
+        {
+            var id = status.ToString().ToLowerInvariant();
+            // Failed/Aborted/Cancelled have no CompletedAt; FailedAt must be used as the end time
+            var saga = CreateSaga(id, status, BaseTime, status == SagaStatus.Completed ? BaseTime.AddMilliseconds(10) : null);
+            if (status is not SagaStatus.Completed)
+                saga.FailedAt = BaseTime.AddMilliseconds(10);
+
+            await sagas.CreateAsync(saga);
+            await store.SaveSnapshotAsync(saga);
+        }
+
+        // Act
+        var purged = await store.PurgeOldSnapshotsAsync(TimeSpan.FromHours(1));
+
+        // Assert
+        purged.Should().Be(terminal.Length);
+        foreach (var status in terminal)
+        {
+            store.GetSnapshotHistory(status.ToString().ToLowerInvariant()).Should().BeEmpty(because: status.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task PurgeOldSnapshotsAsync_RecentTerminalSaga_IsKept()
+    {
+        // Arrange
+        var (store, sagas, _) = CreateStore();
+        var recentAborted = CreateSaga("recent", SagaStatus.Aborted, DateTime.UtcNow.AddMinutes(-5));
+        recentAborted.FailedAt = DateTime.UtcNow.AddMinutes(-5);
+        await sagas.CreateAsync(recentAborted);
+        await store.SaveSnapshotAsync(recentAborted);
+
+        // Act
+        var purged = await store.PurgeOldSnapshotsAsync(TimeSpan.FromHours(1));
+
+        // Assert
+        purged.Should().Be(0);
+        store.GetSnapshotHistory("recent").Should().HaveCount(1);
+    }
+
+    [Fact]
+    public async Task PurgeOldSnapshotsAsync_RunningAndCompensatingSagas_AreNeverPurged()
+    {
+        // Arrange
+        var (store, sagas, _) = CreateStore();
+        var nonTerminal = new[] { SagaStatus.Pending, SagaStatus.Initialized, SagaStatus.Running, SagaStatus.Compensating };
+
+        foreach (var status in nonTerminal)
+        {
+            var id = status.ToString().ToLowerInvariant();
+            var saga = CreateSaga(id, status, BaseTime);
+            await sagas.CreateAsync(saga);
+            await store.SaveSnapshotAsync(saga);
+        }
+
+        // Act
+        var purged = await store.PurgeOldSnapshotsAsync(TimeSpan.FromHours(1));
+
+        // Assert
+        purged.Should().Be(0);
+        foreach (var status in nonTerminal)
+        {
+            store.GetSnapshotHistory(status.ToString().ToLowerInvariant()).Should().HaveCount(1, because: status.ToString());
+        }
     }
 
     [Fact]

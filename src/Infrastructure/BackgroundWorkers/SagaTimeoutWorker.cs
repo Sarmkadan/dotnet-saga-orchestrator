@@ -25,21 +25,25 @@ public class SagaTimeoutWorker : BackgroundService
     private readonly ILogger<SagaTimeoutWorker> _logger;
     private readonly IEventBus _eventBus;
     private readonly SagaOptions _sagaOptions;
+    private readonly SagaStore _sagaStore;
     private static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(DefaultCheckIntervalSeconds);
     private const int DefaultCheckIntervalSeconds = 30;
+    private DateTime _lastSnapshotPurgeUtc = DateTime.MinValue;
 
     public SagaTimeoutWorker(
         ISagaRepository sagaRepository,
         SagaOrchestrationService orchestrationService,
         ILogger<SagaTimeoutWorker> logger,
         IEventBus eventBus,
-        SagaOptions sagaOptions)
+        SagaOptions sagaOptions,
+        SagaStore sagaStore)
     {
         _sagaRepository = sagaRepository ?? throw new ArgumentNullException(nameof(sagaRepository));
         _orchestrationService = orchestrationService ?? throw new ArgumentNullException(nameof(orchestrationService));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _eventBus = eventBus ?? throw new ArgumentNullException(nameof(eventBus));
         _sagaOptions = sagaOptions ?? throw new ArgumentNullException(nameof(sagaOptions));
+        _sagaStore = sagaStore ?? throw new ArgumentNullException(nameof(sagaStore));
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -51,6 +55,7 @@ public class SagaTimeoutWorker : BackgroundService
             try
             {
                 await CheckAndHandleTimeoutsAsync(stoppingToken);
+                await PurgeSnapshotsIfDueAsync();
                 await Task.Delay(CheckInterval, stoppingToken);
             }
             catch (OperationCanceledException)
@@ -123,5 +128,16 @@ public class SagaTimeoutWorker : BackgroundService
                 _logger.LogError(ex, "Error handling timeout for saga {SagaId}", saga.Id);
             }
         }
+    }
+
+    private async Task PurgeSnapshotsIfDueAsync()
+    {
+        var purgeInterval = TimeSpan.FromMinutes(_sagaOptions.WorkerPolicies.SnapshotPurgeIntervalMinutes);
+        if (DateTime.UtcNow - _lastSnapshotPurgeUtc < purgeInterval)
+            return;
+
+        _lastSnapshotPurgeUtc = DateTime.UtcNow;
+        var retention = TimeSpan.FromMinutes(_sagaOptions.WorkerPolicies.SnapshotRetentionMinutes);
+        await _sagaStore.PurgeOldSnapshotsAsync(retention);
     }
 }

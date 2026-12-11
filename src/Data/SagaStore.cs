@@ -11,6 +11,8 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using SagaOrchestrator.Configuration;
 using SagaOrchestrator.Core.Domain.Enums;
 using SagaOrchestrator.Core.Domain.Models;
 using SagaOrchestrator.Data.Repositories;
@@ -26,20 +28,39 @@ public class SagaStore : IDisposable
     private readonly ISagaRepository _sagaRepository;
     private readonly ISagaStepRepository _stepRepository;
     private readonly ILogger<SagaStore> _logger;
+    private readonly IOptions<SagaOptions> _options;
     private readonly ConcurrentDictionary<string, List<string>> _snapshotHistory = new();
     private bool _disposed;
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="SagaStore"/> class.
+    /// Initializes a new instance of the <see cref="SagaStore"/> class with default <see cref="SagaOptions"/>.
     /// </summary>
     public SagaStore(
         ISagaRepository sagaRepository,
         ISagaStepRepository stepRepository,
         ILogger<SagaStore> logger)
+        : this(sagaRepository, stepRepository, logger, Options.Create(new SagaOptions()))
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SagaStore"/> class.
+    /// </summary>
+    /// <param name="sagaRepository">The saga repository.</param>
+    /// <param name="stepRepository">The saga step repository.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="options">Options supplying <see cref="WorkerPolicies.MaxSnapshotsPerSaga"/>.</param>
+    /// <exception cref="ArgumentNullException">Thrown when any argument is null.</exception>
+    public SagaStore(
+        ISagaRepository sagaRepository,
+        ISagaStepRepository stepRepository,
+        ILogger<SagaStore> logger,
+        IOptions<SagaOptions> options)
     {
         _sagaRepository = sagaRepository ?? throw new ArgumentNullException(nameof(sagaRepository));
         _stepRepository = stepRepository ?? throw new ArgumentNullException(nameof(stepRepository));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _options = options ?? throw new ArgumentNullException(nameof(options));
     }
 
     /// <summary>
@@ -52,10 +73,17 @@ public class SagaStore : IDisposable
 
         var snapshot = JsonSerializer.Serialize(saga);
         var history = _snapshotHistory.GetOrAdd(saga.Id, _ => new List<string>());
+        var maxSnapshots = Math.Max(1, _options.Value.WorkerPolicies.MaxSnapshotsPerSaga);
 
         lock (history)
         {
             history.Add(snapshot);
+
+            var excess = history.Count - maxSnapshots;
+            if (excess > 0)
+            {
+                history.RemoveRange(0, excess);
+            }
         }
 
         await _sagaRepository.UpdateAsync(saga);
@@ -124,9 +152,11 @@ public class SagaStore : IDisposable
     }
 
     /// <summary>
-    /// Purges snapshot history for completed or compensated sagas older than the given threshold.
+    /// Purges snapshot history for sagas in a terminal status (Completed, Failed, Compensated, Aborted,
+    /// TimedOut, Cancelled) whose end time is older than the given threshold. Running sagas are never purged.
     /// </summary>
-    /// <param name="olderThan">Age threshold for purging.</param>
+    /// <param name="olderThan">Age threshold for purging. The end time is <see cref="Saga.CompletedAt"/>,
+    /// falling back to <see cref="Saga.FailedAt"/>, then <see cref="Saga.StartedAt"/>.</param>
     /// <returns>Number of sagas whose history was purged.</returns>
     public async Task<int> PurgeOldSnapshotsAsync(TimeSpan olderThan)
     {
@@ -135,8 +165,9 @@ public class SagaStore : IDisposable
         var purged = 0;
 
         foreach (var saga in all.Where(s =>
-            s.Status is SagaStatus.Completed or SagaStatus.Compensated &&
-            (s.CompletedAt ?? s.StartedAt) < cutoff))
+            s.Status is SagaStatus.Completed or SagaStatus.Failed or SagaStatus.Compensated
+                or SagaStatus.Aborted or SagaStatus.TimedOut or SagaStatus.Cancelled &&
+            (s.CompletedAt ?? s.FailedAt ?? s.StartedAt) < cutoff))
         {
             if (_snapshotHistory.TryRemove(saga.Id, out _))
                 purged++;
