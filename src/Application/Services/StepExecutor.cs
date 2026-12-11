@@ -26,18 +26,37 @@ public class StepExecutor
     private readonly ISagaStepRepository _stepRepository;
     private readonly ILogger<StepExecutor> _logger;
     private readonly SagaOptions _options;
+    private readonly IStepActionInvoker _stepActionInvoker;
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="StepExecutor"/> class.
+    /// Initializes a new instance of the <see cref="StepExecutor"/> class with no step action invoker.
+    /// Steps complete without performing any work unless the class is subclassed.
     /// </summary>
     public StepExecutor(
         ISagaStepRepository stepRepository,
         ILogger<StepExecutor> logger,
         IOptions<SagaOptions> options)
+        : this(stepRepository, logger, options, new NoOpStepActionInvoker())
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="StepExecutor"/> class.
+    /// </summary>
+    /// <param name="stepRepository">Repository the step state is written to.</param>
+    /// <param name="logger">Logger for step execution events.</param>
+    /// <param name="options">Saga options supplying retry and timeout defaults.</param>
+    /// <param name="stepActionInvoker">Performs the forward action of each attempt.</param>
+    public StepExecutor(
+        ISagaStepRepository stepRepository,
+        ILogger<StepExecutor> logger,
+        IOptions<SagaOptions> options,
+        IStepActionInvoker stepActionInvoker)
     {
         _stepRepository = stepRepository ?? throw new ArgumentNullException(nameof(stepRepository));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = options?.Value ?? new SagaOptions();
+        _stepActionInvoker = stepActionInvoker ?? throw new ArgumentNullException(nameof(stepActionInvoker));
     }
 
     /// <summary>
@@ -171,8 +190,6 @@ public class StepExecutor
     /// <param name="ct">Token that signals timeout or cancellation of the attempt.</param>
     protected virtual Task ExecuteStepActionAsync(SagaStep step, CancellationToken ct)
     {
-        // Placeholder: in a real implementation this would invoke the step's
-        // registered action delegate or send a command to the target service.
-        return Task.CompletedTask;
+        return _stepActionInvoker.InvokeAsync(step, ct);
     }
 }

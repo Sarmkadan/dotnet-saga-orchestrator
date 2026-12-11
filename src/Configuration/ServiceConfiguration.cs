@@ -48,6 +48,10 @@ public static class ServiceConfiguration
         services.AddSingleton<SagaOrchestrationService>();
         services.AddSingleton<IMetricsService, MetricsService>();
 
+        // Step actions: POST to each step's ServiceUrl. Registered only if the caller has not supplied its own invoker.
+        services.AddHttpClient();
+        services.TryAddSingleton<IStepActionInvoker, HttpStepActionInvoker>();
+
         // Register background workers
         services.AddHostedService<EventProcessingWorker>();
 

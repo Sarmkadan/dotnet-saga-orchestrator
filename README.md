@@ -43,6 +43,38 @@ Most saga examples stop at the happy path. This library covers the parts that ar
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the layer breakdown (Core / Application / Data / Infrastructure), the saga execution and compensation data flow, extension points, and the reasoning behind the bigger design decisions.
 
+### Step actions and plugging a custom invoker
+
+`StepExecutor` runs each attempt of a step by calling an `IStepActionInvoker`. Its `InvokeAsync(SagaStep step, CancellationToken ct)` method performs the forward action; any thrown exception counts as a failed attempt and is retried according to the step's retry policy. Each attempt runs inside the step's timeout.
+
+`HttpStepActionInvoker` is the default. It POSTs a JSON body to `step.ServiceUrl` with the fields `sagaId`, `stepId`, `stepName` and `attempt` (taken from `SagaStep.AttemptCount`) and throws `HttpRequestException` on a non-success status code. `AddSagaOrchestrator()` registers it through `TryAddSingleton`, so a custom invoker registered before the call takes precedence. `StepExecutor` constructed without an invoker uses `NoOpStepActionInvoker`, which completes every step without doing any work.
+
+To replace the HTTP call (for example with a message bus or a gRPC client), implement the interface and pass it to the `StepExecutor` constructor:
+
+```csharp
+using System.Threading;
+using System.Threading.Tasks;
+using SagaOrchestrator.Application.Services;
+using SagaOrchestrator.Core.Domain.Models;
+
+public sealed class BusStepActionInvoker : IStepActionInvoker
+{
+    private readonly IMessageBus _bus; // your transport
+
+    public BusStepActionInvoker(IMessageBus bus) => _bus = bus;
+
+    public Task InvokeAsync(SagaStep step, CancellationToken ct) =>
+        _bus.SendAsync(step.ServiceUrl, new { step.SagaId, step.Id, step.Name, attempt = step.AttemptCount }, ct);
+}
+
+// Composition root:
+services.AddSingleton<IStepActionInvoker, BusStepActionInvoker>();
+// or construct directly:
+var executor = new StepExecutor(stepRepository, logger, options, new BusStepActionInvoker(bus));
+```
+
+Registration order: `AddSagaOrchestrator()` skips its HTTP default if an `IStepActionInvoker` is already registered. Registering yours afterwards also works, because the last registration wins when the service is resolved.
+
 
 ## Persistence and Recovery
 
