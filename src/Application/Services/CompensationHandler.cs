@@ -66,7 +66,15 @@ public class CompensationHandler
             "Starting compensation for saga {SagaId} with strategy {Strategy}, {Count} steps to compensate",
             saga.Id, strategy, completedSteps.Count);
 
-        var ordered = OrderStepsForCompensation(completedSteps, strategy);
+        var candidates = strategy == CompensationStrategy.FromFailurePoint
+            ? StepsBeforeFailurePoint(steps, completedSteps)
+            : completedSteps;
+        var ordered = OrderStepsForCompensation(candidates, strategy);
+
+        if (strategy == CompensationStrategy.Manual)
+        {
+            return await RecordPendingManualCompensationsAsync(saga.Id, ordered, cancellationToken);
+        }
 
         if (strategy == CompensationStrategy.Parallel)
         {
@@ -88,9 +96,11 @@ public class CompensationHandler
         {
             CompensationStrategy.ReverseOrder => completedSteps.OrderByDescending(s => s.Order).ToList(),
             CompensationStrategy.ForwardOrder => completedSteps.OrderBy(s => s.Order).ToList(),
+            // CompensateAsync has already limited completedSteps to the steps before the failure point.
             CompensationStrategy.FromFailurePoint => completedSteps.OrderByDescending(s => s.Order).ToList(),
             CompensationStrategy.Parallel => completedSteps,
-            CompensationStrategy.Manual => completedSteps,
+            // Listed last-in-first-out so the order matches how a person would undo the steps by hand.
+            CompensationStrategy.Manual => completedSteps.OrderByDescending(s => s.Order).ToList(),
             _ => completedSteps.OrderByDescending(s => s.Order).ToList()
         };
     }
@@ -116,6 +126,49 @@ public class CompensationHandler
 
         await _compensationRepository.CreateAsync(transaction);
         _logger.LogDebug("Compensation recorded for step {StepId}: success={Success}", step.Id, success);
+    }
+
+    /// <summary>
+    /// Restricts completed steps to those ordered before the earliest Failed or TimedOut step.
+    /// When no step has failed there is no failure point to bound against, so all completed steps are kept.
+    /// </summary>
+    private static List<SagaStep> StepsBeforeFailurePoint(List<SagaStep> steps, List<SagaStep> completedSteps)
+    {
+        var failurePointOrder = steps
+            .Where(s => s.Status is SagaStepStatus.Failed or SagaStepStatus.TimedOut)
+            .Select(s => (int?)s.Order)
+            .Min();
+
+        return failurePointOrder is { } order
+            ? completedSteps.Where(s => s.Order < order).ToList()
+            : completedSteps;
+    }
+
+    /// <summary>
+    /// Leaves the steps untouched for a person to compensate: each one gets a Pending compensation transaction
+    /// and stays Completed. Returns 0 because no automatic compensation failed.
+    /// </summary>
+    private async Task<int> RecordPendingManualCompensationsAsync(string sagaId, List<SagaStep> steps, CancellationToken ct)
+    {
+        foreach (var step in steps)
+        {
+            ct.ThrowIfCancellationRequested();
+            await _compensationRepository.CreateAsync(new CompensationTransaction
+            {
+                SagaId = sagaId,
+                StepId = step.Id,
+                StepName = step.Name,
+                Order = step.Order,
+                CompensationUrl = step.CompensationUrl,
+                Status = CompensationStatus.Pending,
+                InitiatedAt = DateTime.UtcNow
+            });
+        }
+
+        _logger.LogWarning(
+            "Saga {SagaId} uses Manual compensation: {Count} step(s) left Completed and recorded as Pending",
+            sagaId, steps.Count);
+        return 0;
     }
 
     private async Task<int> CompensateSequentialAsync(string sagaId, List<SagaStep> steps, CancellationToken ct)
